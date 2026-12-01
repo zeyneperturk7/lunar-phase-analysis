@@ -221,3 +221,5 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+echo -e "\nnasa_images/\nlocal_images/" >> .gitignore
