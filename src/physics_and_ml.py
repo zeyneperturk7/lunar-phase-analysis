@@ -7,7 +7,7 @@ from sklearn.linear_model import LinearRegression
 from sklearn.preprocessing import PolynomialFeatures
 from sklearn.metrics import mean_absolute_error, root_mean_squared_error
 
-# Klasörlerin var olduğundan emin ol
+# Klasör yapısını garantile
 os.makedirs("data", exist_ok=True)
 os.makedirs("outputs/graphs", exist_ok=True)
 os.makedirs("outputs/synthetic_moon", exist_ok=True)
@@ -17,48 +17,35 @@ SYNODIC_MONTH = 29.53059  # Sinodik ay süresi (gün)
 # 1. FİZİKSEL / TRİGONOMETRİK MODEL (First-Principles)
 def theoretical_illumination(day_index):
     """
-    t=0 (Yeni Ay) kabul edilerek faz açısı ve teorik aydınlanma yüzdesini hesaplar.
+    Güneş-Dünya-Ay faz açısına (alpha) bağlı teorik aydınlanma yüzdesini hesaplar.
     """
-    phase_angle = (2 * np.pi * day_index) / SYNODIC_MONTH
+    phase_angle = (2 * np.pi * np.asarray(day_index)) / SYNODIC_MONTH
     k = (1 - np.cos(phase_angle)) / 2.0
-    return k * 100.0  # Yüzde cinsinden (0 - 100)
+    return k * 100.0
 
-# 2. ARKADAŞIN CSV VERENE KADAR GEÇİCİ TEST VERİSİ ÜRETİCİ
-def create_dummy_csv(filepath="data/lunar_empirical_data.csv"):
-    days = np.arange(0, 24)  # 9 Kasım - 2 Aralık (24 gün)
-    np.random.seed(42)
-    # Gerçekçi olması için teorik değerin üzerine hafif ölçüm gürültüsü ekliyoruz
-    noise = np.random.normal(0, 1.2, size=len(days))
-    illum = np.clip(theoretical_illumination(days) + noise, 0, 100)
-    waxing = [1 if d <= 14 else -1 for d in days]
-    
-    df = pd.DataFrame({
-        "day_index": days,
-        "source": ["NASA"] * len(days),
-        "illumination_pct": np.round(illum, 2),
-        "waxing": waxing
-    })
-    df.to_csv(filepath, index=False)
-    print(f"Geçici veri oluşturuldu: {filepath}")
+# 2. FİZİK TABANLI ÖZELLİK ÇIKARICI (Trigonometrik ML için)
+def trig_features(days):
+    omega = (2 * np.pi) / SYNODIC_MONTH
+    days_arr = np.asarray(days).reshape(-1, 1)
+    return np.hstack([np.sin(omega * days_arr), np.cos(omega * days_arr)])
 
-# 3. SENTETİK AY GÖRÜNTÜSÜ ÜRETİCİ (EK ÖZELLİK)
+# 3. SENTETİK AY GÖRÜNTÜSÜ ÜRETİCİ
 def generate_synthetic_moon(illumination_pct, waxing=1, size=400, save_path="outputs/synthetic_moon/predicted_moon.png"):
     """
-    Tahmin edilen aydınlanma yüzdesine (0-100) ve evre yönüne (1: büyüyen, -1: küçülen)
-    göre ertesi günün tahmini Ay görüntüsünü çizer.
+    Tahmin edilen aydınlanma yüzdesi ve evre yönüne (1: büyüyen, -1: küçülen)
+    göre sentetik Ay görüntüsü oluşturur.
     """
     img = np.zeros((size, size), dtype=np.uint8)
     center = size // 2
     radius = int(size * 0.4)
     k = np.clip(illumination_pct / 100.0, 0.0, 1.0)
 
-    # Ay diskini (tam daire) piksel piksel tarayarak aydınlık bölgeyi oluştur
     y, x = np.ogrid[:size, :size]
     dx = (x - center) / radius
     dy = (y - center) / radius
     inside_disk = (dx**2 + dy**2) <= 1.0
 
-    # Terminator (aydınlık-karanlık sınır elipsi) yarı ekseni
+    # Terminator elips sınırı
     terminator_x = np.cos(np.arccos(2 * k - 1)) * np.sqrt(np.maximum(0, 1 - dy**2))
 
     if waxing == 1:  # Büyüyen Ay (Sağ taraf aydınlık)
@@ -66,69 +53,141 @@ def generate_synthetic_moon(illumination_pct, waxing=1, size=400, save_path="out
     else:             # Küçülen Ay (Sol taraf aydınlık)
         lit_mask = inside_disk & (dx <= terminator_x)
 
-    img[lit_mask] = 245  # Aydınlık yüzey parlaklığı
-    img[inside_disk & (~lit_mask)] = 20  # Karanlık yüzey (hafif Dünya ışığı efekti)
-    
-    # Hafif yumuşatma (gerçekçi kenar geçişi için)
+    img[lit_mask] = 245  # Aydınlık yüzey
+    img[inside_disk & (~lit_mask)] = 20  # Karanlık yüzey (Earthshine efekti)
     img = cv2.GaussianBlur(img, (5, 5), 0)
     cv2.imwrite(save_path, img)
-    print(f"Sentetik Ay görüntüsü kaydedildi: {save_path}")
 
-# 4. ANA ÇALIŞMA AKIŞI: MODELLEME, TAHMİN VE GRAFİK
-def run_analysis():
+# 4. ANA ANALİZ, MODEL YARIŞI VE RAPORLAMA
+def run_full_pipeline(target_day=None):
     csv_path = "data/lunar_empirical_data.csv"
     if not os.path.exists(csv_path):
-        create_dummy_csv(csv_path)  # Arkadaşın CSV'yi attığında burası otomatik gerçek veriyi okur
+        raise FileNotFoundError(
+            f"'{csv_path}' bulunamadı! Önce 'python3 src/image_processing.py' komutunu çalıştır."
+        )
 
     df = pd.read_csv(csv_path)
+    df = df.sort_values("day_index").reset_index(drop=True)
+
     X = df[["day_index"]].values
     y = df["illumination_pct"].values
+    days_flat = df["day_index"].values
 
-    # Teorik eğri (0'dan 30. güne tüm döngü)
-    all_days = np.arange(0, 31)
-    y_theoretical = theoretical_illumination(all_days)
+    # ---------------------------------------------------------
+    # A) TÜM VERİ ÜZERİNDE EĞİTİM (In-Sample Fit)
+    # ---------------------------------------------------------
+    y_theo = theoretical_illumination(days_flat)
 
-    # Polynomial Regression (Derece 3 - S eğrisini yakalamak için)
     poly = PolynomialFeatures(degree=3)
-    X_poly = poly.fit_transform(X)
-    model = LinearRegression().fit(X_poly, y)
+    poly_model = LinearRegression().fit(poly.fit_transform(X), y)
+    y_pred_poly = np.clip(poly_model.predict(poly.fit_transform(X)), 0, 100)
 
-    # Tüm günler ve bir sonraki gün tahmini
-    next_day = int(df["day_index"].max()) + 1
-    next_day_pred = np.clip(model.predict(poly.transform([[next_day]]))[0], 0, 100)
-    next_day_theo = theoretical_illumination(next_day)
+    trig_model = LinearRegression().fit(trig_features(X), y)
+    y_pred_trig = np.clip(trig_model.predict(trig_features(X)), 0, 100)
 
-    # Hata Analizi (Mevcut veriler üzerinde Teorik vs. Gözlemsel)
-    y_theo_current = theoretical_illumination(df["day_index"].values)
-    mae = mean_absolute_error(y, y_theo_current)
-    rmse = root_mean_squared_error(y, y_theo_current)
+    # ---------------------------------------------------------
+    # B) GELECEK TAHMİN TESTİ (İlk 24 günle eğit, son 7 günü tahmin et)
+    # ---------------------------------------------------------
+    split_idx = min(24, len(df) - 3)
+    X_train, y_train = X[:split_idx], y[:split_idx]
+    X_test, y_test = X[split_idx:], y[split_idx:]
 
-    print(f"\n--- ANALİZ SONUÇLARI ---")
-    print(f"Teorik vs. Gözlemsel MAE : %{mae:.2f}")
-    print(f"Teorik vs. Gözlemsel RMSE: %{rmse:.2f}")
-    print(f"{next_day}. Gün İçin ML Tahmini      : %{next_day_pred:.2f}")
-    print(f"{next_day}. Gün İçin Teorik Beklenti : %{next_day_theo:.2f}")
+    poly_val = LinearRegression().fit(poly.fit_transform(X_train), y_train)
+    test_pred_poly = np.clip(poly_val.predict(poly.fit_transform(X_test)), 0, 100)
 
-    # Ertesi günün sentetik Ay görüntüsünü üret
-    waxing_next = 1 if next_day <= 14 else -1
-    generate_synthetic_moon(next_day_pred, waxing=waxing_next, save_path=f"outputs/synthetic_moon/day_{next_day}_pred.png")
+    trig_val = LinearRegression().fit(trig_features(X_train), y_train)
+    test_pred_trig = np.clip(trig_val.predict(trig_features(X_test)), 0, 100)
 
-    # Karşılaştırma Grafiği Çiz
-    plt.figure(figsize=(10, 5))
-    plt.plot(all_days, y_theoretical, label="Teorik Fiziksel Model (First-Principles)", color="navy", linewidth=2)
-    plt.scatter(df["day_index"], y, label="OpenCV Gözlemsel Veri (NASA/Local)", color="darkorange", zorder=5)
-    plt.plot(all_days, np.clip(model.predict(poly.transform(all_days.reshape(-1, 1))), 0, 100),
-             "--", label="Polynomial Regression (Deg=3)", color="green")
-    plt.scatter([next_day], [next_day_pred], color="red", s=100, label=f"Ertesi Gün Tahmini (Gün {next_day}: %{next_day_pred:.1f})", zorder=6)
+    # ---------------------------------------------------------
+    # C) KARŞILAŞTIRMALI METRİK TABLOSU (MAE & RMSE)
+    # ---------------------------------------------------------
+    metrics_df = pd.DataFrame({
+        "Model": [
+            "1. Teorik Fiziksel Model (First-Principles)",
+            "2. Saf Polynomial Regression (Deg=3)",
+            "3. Physics-Informed Trigonometrik ML"
+        ],
+        "Tüm Veri MAE (%)": [
+            mean_absolute_error(y, y_theo),
+            mean_absolute_error(y, y_pred_poly),
+            mean_absolute_error(y, y_pred_trig)
+        ],
+        "Tüm Veri RMSE (%)": [
+            root_mean_squared_error(y, y_theo),
+            root_mean_squared_error(y, y_pred_poly),
+            root_mean_squared_error(y, y_pred_trig)
+        ],
+        "Gelecek 7 Gün Tahmin MAE (%)": [
+            mean_absolute_error(y_test, theoretical_illumination(X_test.flatten())),
+            mean_absolute_error(y_test, test_pred_poly),
+            mean_absolute_error(y_test, test_pred_trig)
+        ],
+        "Gelecek 7 Gün Tahmin RMSE (%)": [
+            root_mean_squared_error(y_test, theoretical_illumination(X_test.flatten())),
+            root_mean_squared_error(y_test, test_pred_poly),
+            root_mean_squared_error(y_test, test_pred_trig)
+        ]
+    })
 
-    plt.title("Ay Evresi Aydınlanma Oranı: Teorik Model vs. Gözlemsel Veri ve Tahmin")
-    plt.xlabel("Gün İndeksi (0 = 9 Kasım 2026 Yeni Ay)")
+    print("\n" + "="*82)
+    print("AY EVRESİ MODEL PERFORMANS VE HATA ANALİZİ TABLOSU")
+    print("="*82)
+    print(metrics_df.to_string(index=False, float_format=lambda x: f"{x:.3f}"))
+    print("="*82)
+
+    # ---------------------------------------------------------
+    # D) İSTENİLEN GÜN İÇİN TAHMİN VE SENTETİK GÖRÜNTÜ
+    # ---------------------------------------------------------
+    if target_day is None:
+        target_day = int(days_flat.max()) + 1
+
+    pred_trig_target = np.clip(trig_model.predict(trig_features([target_day]))[0], 0, 100)
+    pred_poly_target = np.clip(poly_model.predict(poly.transform([[target_day]]))[0], 0, 100)
+    theo_target = theoretical_illumination(target_day)
+
+    cycle_pos = target_day % SYNODIC_MONTH
+    waxing_target = 1 if cycle_pos <= (SYNODIC_MONTH / 2.0) else -1
+
+    print(f"\n--- HEDEF GÜN ({target_day}. GÜN) TAHMİN SONUÇLARI ---")
+    print(f"Teorik Fiziksel Beklenti       : %{theo_target:.2f}")
+    print(f"Physics-Informed (Trig) Tahmini: %{pred_trig_target:.2f}")
+    print(f"Saf Polinom (Deg=3) Tahmini    : %{pred_poly_target:.2f}")
+
+    trig_img_path = f"outputs/synthetic_moon/day_{target_day}_physics_pred.png"
+    poly_img_path = f"outputs/synthetic_moon/day_{target_day}_poly_pred.png"
+    generate_synthetic_moon(pred_trig_target, waxing=waxing_target, save_path=trig_img_path)
+    generate_synthetic_moon(pred_poly_target, waxing=waxing_target, save_path=poly_img_path)
+    print(f"Sentetik Ay görselleri kaydedildi:\n  - {trig_img_path}\n  - {poly_img_path}")
+
+    # ---------------------------------------------------------
+    # E) FİNAL KARŞILAŞTIRMA GRAFİĞİ
+    # ---------------------------------------------------------
+    max_plot = max(int(days_flat.max()) + 2, target_day + 1)
+    plot_days = np.arange(0, max_plot + 1)
+
+    plt.figure(figsize=(11, 5.5))
+    plt.plot(plot_days, theoretical_illumination(plot_days), label="Teorik Fiziksel Model (Cosine)", color="navy", linewidth=2)
+    plt.scatter(days_flat, y, label="NASA / OpenCV Gözlemsel Veri", color="darkorange", zorder=5, s=45)
+    plt.plot(plot_days, np.clip(trig_model.predict(trig_features(plot_days)), 0, 100),
+             "-.", label="Physics-Informed (Trigonometrik ML)", color="teal", linewidth=2)
+    plt.plot(plot_days, np.clip(poly_model.predict(poly.transform(plot_days.reshape(-1, 1))), 0, 100),
+             "--", label="Saf Polynomial Regression (Deg=3)", color="gray", alpha=0.8)
+
+    plt.scatter([target_day], [pred_trig_target], color="crimson", s=110, zorder=6,
+                label=f"Hedef Gün ({target_day}) Fizik-ML Tahmini: %{pred_trig_target:.1f}")
+
+    plt.title("Ay Evresi Aydınlanma Analizi: Fiziksel Model vs. Regresyon Modelleri (31 Günlük Döngü)")
+    plt.xlabel("Gün İndeksi (0 = 9 Kasım 2026)")
     plt.ylabel("Aydınlanma Yüzdesi (%)")
     plt.legend()
     plt.grid(True, alpha=0.3)
     plt.tight_layout()
-    plt.savefig("outputs/graphs/illumination_comparison.png", dpi=300)
-    print("Grafik kaydedildi: outputs/graphs/illumination_comparison.png")
+
+    graph_path = f"outputs/graphs/final_comparison_day_{target_day}.png"
+    plt.savefig(graph_path, dpi=300)
+    print(f"Final grafik kaydedildi: {graph_path}")
 
 if __name__ == "__main__":
-    run_analysis()
+    raw = input("Tahmin yapmak istediğiniz gün indeksini girin (Boş bırakıp Enter'a basarsanız 31. gün hesaplanır): ").strip()
+    target = int(raw) if raw else None
+    run_full_pipeline(target)
